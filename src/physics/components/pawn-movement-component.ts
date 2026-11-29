@@ -1,3 +1,4 @@
+import { NativeFunctionIndex_T } from "../../ue-script/native-function-index";
 import { ENetMode_T } from "@l2js/engine/un-level-info";
 import RAPIER from "@dimforge/rapier3d";
 import { Box3, Euler, LoopOnce, Object3D, Quaternion, Vector3 } from "three";
@@ -24,6 +25,7 @@ import type PlayerController from "../../objects/player-controller";
 import type LandmarkComponent from "../../rendering/components/landmark-component";
 import type { Vector3Arr } from "@l2js/engine";
 import type { IWaterVolumeDecodeInfo } from "@l2js/engine/contracts/volume";
+import { isInShadowRange } from "../../objects/shadow-projector";
 
 const tmpPosition = new Vector3();
 const tmpFloorPosition = new Vector3();
@@ -890,7 +892,7 @@ export class PawnMovementComponent extends PhysicsComponent<BaseActor> {
 
         const parent = this.getParent(), script = this.getComponent<ScriptComponent>("script"), vm = script.getVM();
         const target = getScriptActor(actor);
-        if (target.scriptClassId && vm.invokeNative(parent, target, 303, "IsA", ["Pawn"])) return;
+        if (target.scriptClassId && vm.invokeNative(parent, target, NativeFunctionIndex_T.IsA, "IsA", ["Pawn"])) return;
 
         let controller = parent.getUnrealScriptProperty("Controller") as ScriptHost_T;
         const hitNormal = normal.toArray() as Vector3Arr;
@@ -938,7 +940,7 @@ export class PawnMovementComponent extends PhysicsComponent<BaseActor> {
                     const tryCrouch = this.physicsMode === "walking" &&
                         parent.getUnrealScriptProperty("bCanCrouch") &&
                         !parent.getUnrealScriptProperty("bIsCrouched") &&
-                        !(controller && vm.invokeNative(parent, controller, 303, "IsA", ["PlayerController"]));
+                        !(controller && vm.invokeNative(parent, controller, NativeFunctionIndex_T.IsA, "IsA", ["PlayerController"]));
                     if (tryCrouch) {
                         tmpCrouchStart.fromArray(parent.getUnrealScriptProperty("Location") as Vector3Arr);
                         tmpCrouchEnd.set(tmpCrouchStart.x + this.collisionRadius * x, tmpCrouchStart.y + this.collisionRadius * y, tmpCrouchStart.z + this.collisionRadius * z);
@@ -953,7 +955,7 @@ export class PawnMovementComponent extends PhysicsComponent<BaseActor> {
                     }
 
                     controller = parent.getUnrealScriptProperty("Controller") as ScriptHost_T;
-                    if (controller && vm.invokeNative(parent, controller, 303, "IsA", ["AIController"])) {
+                    if (controller && vm.invokeNative(parent, controller, NativeFunctionIndex_T.IsA, "IsA", ["AIController"])) {
                         debugger;
                         throw new Error(`AI controller wall adjustment is not implemented for '${parent.name}'.`);
                     }
@@ -1139,7 +1141,7 @@ export class PawnMovementComponent extends PhysicsComponent<BaseActor> {
     protected updateBubbles(deltaTime: number) { // APawn::UpdateBubbles 0x8c2a00
         const parent = this.getParent(), mesh = this.getComponent<AnimationComponent>("animation").getMeshes().find(mesh => (mesh as any).isLitSkinnedMesh) as LitSkinnedMesh;
 
-        if (!mesh || parent.getUnrealScriptProperty("bSwimAfloat") || deltaTime / (deltaTime + BUBBLE_INTERVAL) <= Math.random()) return;
+        if (!mesh || parent.getUnrealScriptProperty("bSwimAfloat") || !isInShadowRange(parent.position, this.renderManager.player.position) || deltaTime / (deltaTime + BUBBLE_INTERVAL) <= Math.random()) return;
 
         const asset = this.renderManager.getParent().getComponent("asset"), bone = Math.trunc(Math.random() * (mesh.skeleton.bones.length - 1)), bubble = asset.createEffect("LineageEffect.e_u061_bubble");
 

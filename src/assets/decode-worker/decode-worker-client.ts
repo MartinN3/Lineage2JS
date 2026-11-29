@@ -1,5 +1,5 @@
 import DecodeLibrary from "@l2js/engine/decode-library";
-import type { GameStrings_T, MatineeScene_T, UITexture_T, PlayerSkillInfo_T, WorkerToMainMessage_T, PrecacheResult_T, ClientConfig_T, WorkerMemoryStats_T, ConfirmSharedScriptMessage_T } from "./decode-protocol";
+import { getSharedScriptKey, type GameStrings_T, type MatineeScene_T, type UITexture_T, type PlayerSkillInfo_T, type WorkerToMainMessage_T, type PrecacheResult_T, type ClientConfig_T, type WorkerMemoryStats_T, type ConfirmSharedScriptMessage_T } from "./decode-protocol";
 import type { LocalizationProperty_T, LoadSettings_T } from "@l2js/engine/contracts/config";
 import type { ICharacterArmorSelection, INpcDefinition, ICharacterGroup, ICharacterEquipment, INpcEquipment } from "@l2js/engine/contracts/pawn";
 import type DecodeEngine from "./decode-engine";
@@ -157,18 +157,19 @@ function shareScript(library: any): void {
         const cache = cacheScript[key], dict = library[key];
 
         for (const id of Object.keys(dict)) {
-            if (cache.has(id)) dict[id] = cache.get(id);
+            const cacheKey = getSharedScriptKey(key, id, dict[id]);
+            if (cache.has(cacheKey)) dict[id] = cache.get(cacheKey);
             else {
-                cache.set(id, dict[id]);
-                received[key].push(id);
+                cache.set(cacheKey, dict[id]);
+                received[key].push(cacheKey);
                 hasNew = true;
             }
         }
 
-        for (const id of sharedScript[key]) {
-            if (!cache.has(id)) throw new Error(`Shared ${key} entry '${id}' never reached the main thread.`);
+        for (const cacheKey of sharedScript[key]) {
+            if (!cache.has(cacheKey)) throw new Error(`Shared ${key} entry '${cacheKey}' never reached the main thread.`);
 
-            dict[id] = cache.get(id);
+            dict[cacheKey.split("\0", 1)[0]] = cache.get(cacheKey);
         }
     }
 
@@ -229,7 +230,7 @@ export class DecodeWorkerClient {
     protected characterPrecache: Promise<void> = null;
     protected precacheWorker: DecodeWorkerClient = null;
     protected precacheCount = 0;
-    protected characterGroups: Promise<ICharacterGroup[]> = null;
+    protected readonly characterGroups = new Map<string, Promise<ICharacterGroup[]>>();
     protected readonly cacheNpcPrebuilds = new Map<string, Promise<void>>();
     protected loadingWorker: DecodeWorkerClient = null;
     protected loadingSectorCount = 0;
@@ -884,42 +885,59 @@ export class DecodeWorkerClient {
         }
     }
 
-    public precacheCharacters(settings: LoadSettings_T): Promise<void> {
-        if (!this.characterPrecache) this.characterPrecache = this.precacheCharacterGroups(settings);
+    public precacheCharacters(settings: LoadSettings_T, names: string[] = null): Promise<void> {
+        if (!this.characterPrecache) this.characterPrecache = this.precacheCharacterGroups(settings, names);
 
         return this.characterPrecache;
     }
 
-    protected async precacheCharacterGroups(settings: LoadSettings_T): Promise<void> {
+    protected async precacheCharacterGroups(settings: LoadSettings_T, names: string[]): Promise<void> {
         if (!isCacheEnabled(settings)) return;
-        if (this.mainThreadEngine) return this.mainThreadEngine.precacheCharacters(settings);
+        if (this.mainThreadEngine) return this.mainThreadEngine.precacheCharacters(settings, await this.getCharGroups(settings, names));
 
         await this.precacheAssets(async worker => {
-            if (!this.characterGroups) this.characterGroups = worker.queueSector({ type: "charGroups", settings }, false);
-
-            const [groups] = await Promise.all([this.characterGroups, worker.preparePackageDependencies({ type: "packageDependencies", path: "system/LineageWarrior.u", settings }, settings)]);
+            const [groups] = await Promise.all([this.requestCharGroups(settings, names, worker), worker.preparePackageDependencies({ type: "packageDependencies", path: "system/LineageWarrior.u", settings, names }, settings)]);
             let cursor = 0;
 
             await Promise.all(worker.slots.map(async () => {
                 while (cursor < groups.length) {
                     const group = groups[cursor++];
 
-                    await worker.queueSector({ type: "precacheCharacters", settings, charIndex: group.index }, false);
+                    await worker.queueSector({ type: "precacheCharacters", settings, charIndex: group.index, name: group.name }, false);
                 }
             }));
             printLoadingProfile(true);
         });
     }
 
-    public async getCharGroups(settings: LoadSettings_T = {}): Promise<ICharacterGroup[]> {
-        if (this.characterGroups) return this.characterGroups;
-        if (this.mainThreadEngine) return this.mainThreadEngine.decodeCharGroups(settings);
+    public async getCharGroups(settings: LoadSettings_T = {}, names: string[] = null): Promise<ICharacterGroup[]> {
+        const all = this.characterGroups.get("");
+        if (names && all) return (await all).filter(group => names.includes(group.name));
 
-        const workerIndex = this.pickScriptWorker();
+        return this.requestCharGroups(settings, names);
+    }
 
-        if (workerIndex < 0) throw new Error("Decode worker is dead");
+    protected async requestCharGroups(settings: LoadSettings_T, names: string[], worker?: DecodeWorkerClient): Promise<ICharacterGroup[]> {
+        const key = names ? names.join("_") : "";
+        const cached = this.characterGroups.get(key);
+        if (cached) return cached;
 
-        return this.characterGroups = this.dispatch(workerIndex, { type: "charGroups", settings });
+        let request: Promise<ICharacterGroup[]>;
+        if (worker) request = worker.queueSector({ type: "charGroups", settings, names }, false);
+        else if (this.mainThreadEngine) request = this.mainThreadEngine.decodeCharGroups(settings, names);
+        else {
+            const index = this.pickScriptWorker();
+            if (index < 0) throw new Error("Decode worker is dead");
+            request = this.dispatch(index, { type: "charGroups", settings, names });
+        }
+
+        this.characterGroups.set(key, request);
+        try {
+            return await request;
+        } catch (error) {
+            this.characterGroups.delete(key);
+            throw error;
+        }
     }
 
     public getMusicInfo(): Promise<Record<number, string[]>> {

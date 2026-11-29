@@ -1,4 +1,5 @@
-import { isCacheEnabled } from "./cache-storage";
+import { getCacheVersion, hashSettings, isCacheEnabled } from "./cache-storage";
+import requestWebLock from "../web-lock";
 import { refreshSoundBlobUris } from "../sound-uris";
 import { DDSConstants } from "../unreal/dds/dds-constants";
 import type { APackage, UClass } from "@l2js/core";
@@ -16,8 +17,8 @@ import prepareLibraryForTransfer, { collectTransferables } from "./collect-trans
 import * as DecodeCache from "./decode-cache";
 import { serializeLibrary, serializeLibraryBlob, openLibraryFile, hydrateLibraryFile, getLibraryChunkBlob, type SeekableLibrary_T } from "./library-serializer";
 import { dumpObjectClass, dumpObjectScriptProperties } from "@l2js/engine/script-dump-loader";
-import type { GameStrings_T, SkillInfo_T, ItemInfo_T, MatineeScene_T, MatineeAction_T, UITexture_T, PlayerSkillInfo_T, PrecacheResult_T, WorkerMemoryStats_T, ClientConfig_T, ConfirmSharedScriptMessage_T } from "./decode-protocol";
-import DecodeLibrary from "@l2js/engine/decode-library";
+import { getSharedScriptKey, type GameStrings_T, type SkillInfo_T, type ItemInfo_T, type MatineeScene_T, type MatineeAction_T, type UITexture_T, type PlayerSkillInfo_T, type PrecacheResult_T, type WorkerMemoryStats_T, type ClientConfig_T, type ConfirmSharedScriptMessage_T } from "./decode-protocol";
+import DecodeLibrary, { mergeLibraryScripts } from "@l2js/engine/decode-library";
 import DecodeLibraryBuilder from "@l2js/engine/decode-library-builder";
 import getNpcBundleName, { isNpcMeshPackage } from "./npc-bundle";
 import UConfigAudio, { SwimSoundConfig_T, SwimSoundSet_T } from "@l2js/engine/conf-files/un-conf-audio";
@@ -46,8 +47,9 @@ import type { USound } from "@l2js/engine/un-sound";
 import type { UStaticMesh } from "@l2js/engine/static-mesh/un-static-mesh";
 import type { USkeletalMesh } from "@l2js/engine/skeletal-mesh/un-skeletal-mesh";
 import { EPathStyle_T, type USceneManager, type UActionMoveCamera } from "@l2js/engine/un-scene-manager";
-import fetchAsset from "../asset-source";
+import fetchAsset, { getAssetSourceId } from "../asset-source";
 import { isFirefox } from "../../browser";
+import { allCharacterCreationRacesEnabled, enableCloaks } from "../../build-settings";
 
 const minPickupCollisionHeight = Math.fround(0.2);
 
@@ -102,7 +104,8 @@ async function hydrateLibraryAssets(seekable: SeekableLibrary_T, library: Decode
 }
 
 function copyLibraryAssets(target: DecodeLibrary, source: DecodeLibrary): void {
-    for (const key of ["geometries", "geometryInstances", "materials", "materialModifiers", "scriptClasses", "scriptFunctions", "scriptStates", "scriptObjects", "effectTemplates", "actorTemplates", "scriptMeshes", "scriptMaterials", "sounds"] as const)
+    mergeLibraryScripts(target, source);
+    for (const key of ["geometries", "geometryInstances", "materials", "materialModifiers", "effectTemplates", "actorTemplates", "scriptMeshes", "scriptMaterials", "sounds"] as const)
         for (const [id, value] of Object.entries(source[key])) {
             if (id in target[key]) continue;
 
@@ -335,6 +338,20 @@ function getCharacterArmorPaths(row: Record<string, any>, armor: Record<string, 
     return [...meshes.map((mesh, i) => [mesh, textures[i]] as CharacterPartPaths_T), ...additionalMeshes.map((mesh, i) => [mesh, additionalTextures[i]] as CharacterPartPaths_T)].filter(part => part[0] && part[1]);
 }
 
+function getCharacterUnderwearPaths(row: Record<string, any>, armor: Record<string, any>): CharacterPartPaths_T[] {
+    const group = getCharacterArmorGroup(row);
+    const meshes = armor[`${group}_mesh`] as string[];
+    const textures = armor[`${group}_texture`] as string[];
+
+    if (!meshes.some(Boolean)) return []; // Stock Cotton has textures without meshes for m_orc_mystic.
+    if (meshes.length !== textures.length)
+        throw new Error(`Underwear '${armor.id}' has ${meshes.length} meshes and ${textures.length} textures for '${group}'.`);
+    if (meshes.length > row.body_mesh.length)
+        throw new Error(`Underwear '${armor.id}' has too many body parts for '${group}'.`);
+
+    return meshes.map((mesh, i) => [mesh, textures[i]]);
+}
+
 function getCharacterArmorLabel(armor: Record<string, any>, itemNames: Map<number, Record<string, any>>): string {
     const item = itemNames.get(armor.id);
 
@@ -354,6 +371,18 @@ function resolveCharacterPartPaths(row: Record<string, any>, headParts: Characte
     const chest = armorRows.find(row => row.id === armor.chest);
     const isAllDress = chest?.body_part === SchemasC4.CHARACTER_ALLDRESS_SLOT;
     const isFullArmor = isAllDress || chest?.body_part === SchemasC4.CHARACTER_FULL_ARMOR_SLOT;
+
+    if (armor.underwear) {
+        const underwear = armorRows.find(row => row.id === armor.underwear);
+
+        if (!underwear || underwear.body_part !== SchemasC4.CHARACTER_UNDERWEAR_SLOT)
+            throw new Error(`Armor '${armor.underwear}' does not fit 'underwear'.`);
+
+        // Underwear pairs use the chargrp body order: upper, lower, hands, feet.
+        getCharacterUnderwearPaths(row, underwear).forEach((part, i) => {
+            if (part[0] && part[1]) bodyParts[i] = [part];
+        });
+    }
 
     if (isFullArmor) bodyParts[bodyIndices.l] = []; // User::GetPcMeshName 0x738293: full armor supplies the lower mesh, including an empty entry.
     if (isAllDress) {
@@ -482,6 +511,7 @@ export class DecodeEngine {
     protected cacheCharacterHairPieces = new Map<number, CharacterHairPieces_T>();
     protected cacheCharacterHairTables = new Map<string, Record<string, any>[]>();
     protected cacheNpcBundles = new Map<string, CachedBundle_T>();
+    protected readonly cachePawnCombatEffects = new Map<string, Promise<DecodeLibrary>>();
     protected readonly sentScriptIds = { scriptClasses: new Set<string>(), scriptFunctions: new Set<string>(), scriptStates: new Set<string>(), scriptObjects: new Set<string>() };
     protected readonly sentSoundIds = new Set<string>();
     protected readonly cacheTextureBuffers = new Map<string, ArrayBuffer>();
@@ -682,7 +712,7 @@ export class DecodeEngine {
     }
 
     protected prepareCachedPackageAsset(value: any, name: string, uuid: string): any {
-        if (SCRIPT_KEYS.includes(name as any) && this.sentScriptIds[name as typeof SCRIPT_KEYS[number]].has(uuid)) return null;
+        if ((name === "scriptFunctions" || name === "scriptStates") && this.sentScriptIds[name].has(uuid)) return null;
         if (name === "soundBlobCache" && value.assetName && this.sentSoundIds.has(value.assetName.toLowerCase())) value.data = null;
         if (name !== "materials") return value;
         if (value.materialType === "sprite") value.sprites = value.sprites.map((texture: ITextureDecodeInfo) => ({ ...texture }));
@@ -707,7 +737,7 @@ export class DecodeEngine {
     protected async hydrateSectorTransfer(cached: SeekableLibrary_T): Promise<DecodeLibrary> {
         const library = cached.library;
 
-        for (const key of SCRIPT_KEYS)
+        for (const key of ["scriptFunctions", "scriptStates"] as const)
             for (const id of Object.keys(library[key]))
                 if (this.sentScriptIds[key].has(id)) library[key][id] = null;
 
@@ -826,10 +856,23 @@ export class DecodeEngine {
         return this.getPackageDependencies(this.assetLoader.getPackage(sectorName, "Level").path, settings, ready);
     }
 
-    public async getPackageDependencies(path: string, settings: LoadSettings_T, ready: (packages: string[]) => void = null): Promise<string[]> {
+    public async getPackageDependencies(path: string, settings: LoadSettings_T, ready: (packages: string[]) => void = null, characterNames: string[] = null): Promise<string[]> {
         this.setLoadSettings(settings);
         const pkg = this.assetLoader.getPackage(path), packages: string[] = [];
         const cache = new PackageCache(settings);
+
+        let meshPackages: APackage[] = null;
+        if (characterNames) {
+            meshPackages = [];
+            for (const row of await this.decodeCharGrp()) {
+                if (!row.face_mesh.length) continue;
+                const [name, mesh] = splitObjectPath(row.face_mesh[0]);
+                if (!characterNames.includes(mesh.replace(/_m\d+_f$/, ""))) continue;
+
+                const meshPackage = this.assetLoader.getPackage(name, "SkeletalMesh");
+                if (!meshPackages.includes(meshPackage)) meshPackages.push(meshPackage);
+            }
+        }
 
         await this.assetLoader.preparePackages(pkg, 4, async entries => {
             const convertible = entries.filter(entry => /\.(usx|utx|uax)$/i.test(entry.path));
@@ -838,7 +881,7 @@ export class DecodeEngine {
             const paths = convertible.filter(entry => !cache.isComplete(entry.path)).map(entry => entry.path);
             packages.push(...paths);
             if (ready && paths.length) ready(paths);
-        });
+        }, meshPackages);
         await this.usingDecodePackage(pkg);
         return packages;
     }
@@ -969,8 +1012,25 @@ export class DecodeEngine {
 
     protected async fetchScriptClass(path: string): Promise<[APackage, UClass]> {
         const [packageName, objectName] = splitObjectPath(path);
-        const pkg = await this.usingDecodePackage(this.assetLoader.getPackage(packageName, "Script"));
         const lowerName = objectName.toLowerCase();
+        const pkg = this.assetLoader.getPackage(packageName, "Script");
+
+        if (!allCharacterCreationRacesEnabled && packageName.toLowerCase() === "lineagewarrior") {
+            const rows = await this.decodeCharGrp();
+            const row = rows.find(row => row.face_mesh.length && splitObjectPath(row.face_mesh[0])[1].replace(/_m\d+_f$/, "").toLowerCase() === lowerName);
+
+            if (row) {
+                const [meshPackage] = splitObjectPath(row.face_mesh[0]);
+
+                // LineageWarrior imports every race's default skeletal meshes.
+                await Promise.all([
+                    this.assetLoader.preparePackages(pkg, 4, null, []),
+                    this.usingDecodePackage(this.assetLoader.getPackage(meshPackage, "SkeletalMesh"))
+                ]);
+            }
+        }
+
+        await this.usingDecodePackage(pkg);
         const actualName = (pkg.exports.find(entry => (entry.objectName as string).toLowerCase() === lowerName)?.objectName as string) || objectName;
         const cls = pkg.fetchObjectByType<UClass>("Class", actualName);
 
@@ -1042,7 +1102,7 @@ export class DecodeEngine {
             shield: shield && shield.tag === 0 ? { sounds: shield.item_sound, volume: itemConfig.volume, radius: itemConfig.radius } : null
         });
 
-        library.pawnSounds.attackVoice = await Promise.all(["voice_snd_hand", "voice_snd_1hs", "voice_snd_2hs", "voice_snd_dual", "voice_snd_pole", "voice_snd_bow", "voice_snd_unknown", "voice_snd_fist"].map(async field => {
+        library.pawnSounds.attackVoice = await Promise.all(["voice_snd_hand", "voice_snd_1hs", "voice_snd_2hs", "voice_snd_dual", "voice_snd_pole", "voice_snd_bow", "voice_snd_throw", "voice_snd_fist"].map(async field => {
             const paths = row[field] as string[];
 
             return await Promise.all(paths.map(path => path && path.toLowerCase() !== "none" ? this.pullSoundPath(builder, path, false) : null));
@@ -1216,7 +1276,7 @@ export class DecodeEngine {
         await this.pullScriptAssets(library, builder, cls.name, info.scriptProperties);
     }
 
-    protected async pullScriptAssets(library: DecodeLibrary, builder: DecodeLibraryBuilder, classId: string, properties: Record<string, any>, animations = false): Promise<void> {
+    protected async pullScriptAssets(library: DecodeLibrary, builder: DecodeLibraryBuilder, classId: string, properties: Record<string, any>, animations = false, useBaseMesh = false): Promise<void> {
         const meshes = new Set<string>();
         const materials = new Set<string>();
         const sounds = new Set<string>();
@@ -1250,7 +1310,7 @@ export class DecodeEngine {
             if (!library.scriptMeshes[path.toLowerCase()]) {
                 const mesh = await this.fetchSkeletalMesh(path, builder);
 
-                library.scriptMeshes[path.toLowerCase()] = builder.pullSkeletalMesh(mesh, animations);
+                library.scriptMeshes[path.toLowerCase()] = builder.pullSkeletalMesh(mesh, animations, true, animations, useBaseMesh);
                 library.scriptObjects[path.toLowerCase()] = dumpObjectClass(mesh);
             }
         for (const path of materials)
@@ -1599,8 +1659,7 @@ export class DecodeEngine {
         // the bundle carries the pawn defaults so a spawn never has to load LineageMonster.u and the mesh packages it imports
         library.effectSpawnBoneIndex = entry.effectSpawnBoneIndex;
         library.damageEffect = entry.damageEffect;
-        if (entry.damageEffect) await this.pullEffectTemplate(library, builder, entry.damageEffect, true);
-        await this.pullAttackImpactEffects(library, builder);
+        await this.pullPawnCombatEffects(library, settings);
         await this.pullAnimationNotifyEffects(builder, sourceInfo.animationNotifies);
         await this.pullScriptEffectTemplates(library, builder);
         await this.pullScriptActorTemplates(library, builder);
@@ -1765,10 +1824,11 @@ export class DecodeEngine {
             sharedScript[key] = [];
 
             for (const [id, value] of Object.entries(library[key])) {
-                if (!independent && sent.has(id)) sharedScript[key].push(id);
+                const cacheKey = getSharedScriptKey(key, id, value);
+                if (!independent && sent.has(cacheKey)) sharedScript[key].push(cacheKey);
                 else {
                     kept[id] = value;
-                    fresh.push([sent, id]);
+                    fresh.push([sent, cacheKey]);
                 }
             }
 
@@ -1943,6 +2003,7 @@ export class DecodeEngine {
         if (classPaths.some(path => path.toLowerCase() === "lineageeffect.e_u091_aura")) await this.pullHeroMesh(library, builder);
         for (const path of soundPaths) library.sounds[path] = await this.pullSoundPath(builder, path, requiredSounds);
         for (const path of scriptClassPaths) {
+            if (classPaths.includes(path)) continue;
             const [, cls] = await this.fetchScriptClass(path);
 
             builder.pullScriptClasses([cls]);
@@ -2256,9 +2317,9 @@ export class DecodeEngine {
             socialSounds,
             systemMessages: Object.fromEntries(messages.datarows.map((row: any) => [row.id, row.message])),
             systemMessageGroups: Object.fromEntries(messages.datarows.map((row: any) => [row.id, row.group])),
-            systemMessageColors: Object.fromEntries(messages.datarows.map((row: any) => [row.id, ((row.UNK_1 & 0xff) << 24 | row.rgb[2] << 16 | row.rgb[1] << 8 | row.rgb[0]) >>> 0])), // NWindow 0x1005c274 uses the record's rgb + alpha bytes verbatim as an 0xAARRGGBB dword.
-            systemMessageSounds: Object.fromEntries(messages.datarows.filter((row: any) => row.item_sound && row.item_sound !== "None").map((row: any) => [row.id, row.item_sound])),
-            systemMessageVoices: Object.fromEntries(messages.datarows.filter((row: any) => row.sys_msg_ref && row.sys_msg_ref !== "None").map((row: any) => [row.id, row.sys_msg_ref])),
+            systemMessageColors: Object.fromEntries(messages.datarows.map((row: any) => [row.id, ((row.alpha & 0xff) << 24 | row.rgb[2] << 16 | row.rgb[1] << 8 | row.rgb[0]) >>> 0])), // NWindow 0x1005c274 uses the record's rgb + alpha bytes verbatim as an 0xAARRGGBB dword.
+            systemMessageSounds: Object.fromEntries(messages.datarows.filter((row: any) => row.sound && row.sound !== "None").map((row: any) => [row.id, row.sound])),
+            systemMessageVoices: Object.fromEntries(messages.datarows.filter((row: any) => row.voice && row.voice !== "None").map((row: any) => [row.id, row.voice])),
             sysStrings: Object.fromEntries(sysStrings.datarows.map((row: any) => [row.id, row.name])),
             serverNames: Object.fromEntries(servers.datarows.map((row: any) => [row.server_id + 1, row.server_name])), // servername-e.dat ids are 0-based; login server ids start at 1 (server 1 = Bartz in the L2.4_20 capture).
             skillIcons,
@@ -2266,6 +2327,7 @@ export class DecodeEngine {
             skillRecords,
             skillCastStyles: Object.fromEntries(tables.skills.map(row => [`${row.skill_id}:${row.skill_level}`, row.cast_style])),
             npcPassiveSkills: Object.fromEntries(npcGroups.datarows.map((row: any) => [row.tag, row.dtab])),
+            npcHpShowable: Object.fromEntries(npcGroups.datarows.map((row: any) => [row.tag, row.hpshowable !== 0])),
             npcNames: Object.fromEntries(npcNames.datarows.map((row: any) => [row.id, row.name])),
             staticObjectNames: Object.fromEntries(staticObjectNames.datarows.map((row: any) => [row.id, row.name])),
             npcTitles: Object.fromEntries(npcNames.datarows.filter((row: any) => row.description).map((row: any) => [row.id, row.description])),
@@ -2275,7 +2337,7 @@ export class DecodeEngine {
             recipes: recipes.datarows.map((row: any) => ({ id: row.id_mk, itemId: row.id_recipe, level: row.level, productId: row.id_item, count: row.count, mpCost: row.mp_cost, successRate: row.success_rate, materials: row.materials })),
             hennas: Object.fromEntries(hennas.datarows.map((row: any) => [row.id, { dyeItemId: row.dye_id, name: row.name, icon: row.icon, addName: row.symbol_add_name, description: row.symbol_add_desc.replace(/\\n/g, "\n") }])),
             quests: quests.datarows.map((row: any) => ({
-                tag: row["tag_?"],
+                tag: row.tag,
                 id: row.quest_id,
                 progressId: row.quest_prog | 0,
                 title: row.main_name,
@@ -2283,20 +2345,20 @@ export class DecodeEngine {
                 description: row.description.replace(/\\n/g, "\n"),
                 itemIds: row.tab1,
                 itemCounts: row.tab2,
-                minLevel: row["UNK_npc1_?"] | 0,
-                maxLevel: row["UNK_npc2_?"] | 0,
-                classification: row["UNK_npc3_?"] | 0,
+                minLevel: row.min_level | 0,
+                maxLevel: row.max_level | 0,
+                classification: row.classification | 0,
                 entityName: row.entity_name,
                 questX: row.quest_x,
                 questY: row.quest_y,
                 questZ: row.quest_z,
-                unk0: row.UNK_0,
-                unk1: row.UNK_1,
-                unk2: row.UNK_2,
-                unk3: row.UNK_3,
-                entityX: row["entity_x_?"],
-                entityY: row["entity_y_?"],
-                entityZ: row["entity_z_?"],
+                isHuntingTarget: row.is_hunting_target !== 0,
+                showsProgressComplete: row.shows_progress_complete !== 0,
+                showsItemsComplete: row.shows_items_complete !== 0,
+                startNpcId: row.start_npc_id,
+                entityX: row.entity_x,
+                entityY: row.entity_y,
+                entityZ: row.entity_z,
                 raceRestriction: row.race_restricion,
                 shortDescription: row.short_description
             })),
@@ -2437,11 +2499,11 @@ export class DecodeEngine {
                     if (sound && sound.toLowerCase() !== "none") attack.sounds.push({ phase, sound, volume: sounds[`${prefix}_sound_vol_${i}`] as number, radius: sounds[`${prefix}_sound_rad_${i}`] as number });
                 }
 
-                if (phase === "casting" || phase === "shot") // Engine.dll PlaySkillSound 0x797f3c: after the phase sounds, the _sub (casting) or _throw (shot) voice of the pawn's CharClassID.
+                if (phase === "casting" || phase === "shot") // Engine.dll PlaySkillSound 0x797f3c: after the phase sounds, the _cast (casting) or _magic (shot) voice of the pawn's CharClassID.
                     SKILL_VOICE_GROUPS.forEach(([charClassId, group]) => {
-                        const sound = sounds[`${group}_${phase === "casting" ? "sub" : "throw"}`] as string;
+                        const sound = sounds[`${group}_${phase === "casting" ? "cast" : "magic"}`] as string;
 
-                        if (sound && sound.toLowerCase() !== "none") attack.sounds.push({ phase, sound, volume: sounds.sound_vol as number, radius: sounds.sound_rad as number, charClassId });
+                        if (sound && sound.toLowerCase() !== "none") attack.sounds.push({ phase, sound, volume: sounds.cast_volume as number, radius: sounds.cast_rad as number, charClassId });
                     });
             }
         }
@@ -2599,6 +2661,7 @@ export class DecodeEngine {
         }
 
         this.cacheNpcBundles.clear();
+        this.cachePawnCombatEffects.clear();
         if (isFirefox) this.cacheCharacterBundles.clear();
     }
 
@@ -2799,9 +2862,48 @@ export class DecodeEngine {
 
         library.effectSpawnBoneIndex = index;
         library.damageEffect = damageEffect ? damageEffect.name : null;
-        if (damageEffect) await this.pullEffectTemplate(library, builder, damageEffect.name, true);
+        await this.pullPawnCombatEffects(library, builder.getSettings());
+    }
 
-        await this.pullAttackImpactEffects(library, builder);
+    protected async pullPawnCombatEffects(library: DecodeLibrary, settings: LoadSettings_T): Promise<void> {
+        if (library.damageEffect) copyLibraryAssets(library, await this.getPawnCombatEffects(settings, library.damageEffect));
+        copyLibraryAssets(library, await this.getPawnCombatEffects(settings));
+    }
+
+    protected async getPawnCombatEffects(settings: LoadSettings_T, damageEffect: string = null): Promise<DecodeLibrary> {
+        const name = damageEffect ? `pawn_damage_${encodeURIComponent(damageEffect)}` : "pawn_attack_impacts";
+        const key = `${getAssetSourceId()}:${name}:${getCacheVersion(settings)}:${hashSettings(settings)}`;
+        let effects = this.cachePawnCombatEffects.get(key);
+
+        if (!effects) {
+            effects = isCacheEnabled(settings) ? requestWebLock(`build:${key}`, async () => {
+                const cached = await DecodeCache.loadCachedLibrary(name, settings);
+                if (cached) return cached;
+
+                const library = await this.decodePawnCombatEffects(settings, damageEffect);
+                await DecodeCache.storeCachedLibraryDurable(name, settings, library);
+                return library;
+            }) : this.decodePawnCombatEffects(settings, damageEffect);
+            this.cachePawnCombatEffects.set(key, effects);
+        }
+
+        try {
+            return await effects;
+        } catch (error) {
+            if (this.cachePawnCombatEffects.get(key) === effects) this.cachePawnCombatEffects.delete(key);
+            throw error;
+        }
+    }
+
+    protected async decodePawnCombatEffects(settings: LoadSettings_T, damageEffect: string): Promise<DecodeLibrary> {
+        const library = new DecodeLibrary();
+        const builder = this.createDecodeBuilder(library, settings);
+
+        if (damageEffect) await this.pullEffectTemplate(library, builder, damageEffect, true);
+        else await this.pullAttackImpactEffects(library, builder);
+        prepareLibraryForTransfer(library, this.collectPackageBuffers(), SCRIPT_KEYS.map(key => library[key]));
+        if (settings.rgbaTextures !== false) convertDDSMaterialsToRGBA(library);
+        return library;
     }
 
     protected async pullAttackImpactEffects(library: DecodeLibrary, builder: DecodeLibraryBuilder): Promise<void> { // SkillEffectPlacement.addAttackImpact spawns these from the attacker's own library
@@ -2847,9 +2949,12 @@ export class DecodeEngine {
         const armorSlots = Object.values(SchemasC4.CHARACTER_ARMOR_SLOTS).flat();
 
         for (const armorRow of await this.decodeArmorGrp()) {
-            if (!armorSlots.includes(armorRow.body_part)) continue;
+            const isUnderwear = armorRow.body_part === SchemasC4.CHARACTER_UNDERWEAR_SLOT;
 
-            for (const [mesh, texture] of getCharacterArmorPaths(row, armorRow)) {
+            if (!isUnderwear && !armorSlots.includes(armorRow.body_part)) continue;
+
+            for (const [mesh, texture] of isUnderwear ? getCharacterUnderwearPaths(row, armorRow) : getCharacterArmorPaths(row, armorRow)) {
+                if (!mesh || !texture) continue;
                 meshPaths.add(mesh);
                 texturePaths.add(texture);
             }
@@ -3098,17 +3203,13 @@ export class DecodeEngine {
         return transfer;
     }
 
-    public async precacheCharacters(settings: LoadSettings_T, charIndex: number = null): Promise<void> {
+    public async precacheCharacters(settings: LoadSettings_T, groups: { index: number, name: string }[] = null): Promise<void> {
         this.setLoadSettings(settings);
         if (!isCacheEnabled(settings)) return;
 
         await this.sweepCache(settings);
 
-        const groups = await this.decodeCharGroups(settings);
-
-        for (const group of groups) {
-            if (charIndex !== null && group.index !== charIndex) continue;
-
+        for (const group of groups || await this.decodeCharGroups(settings)) {
             const name = characterBundleCacheName(group.index, group.name);
 
             if (!this.cacheCharacterBundles.has(group.index) && !await DecodeCache.hasCachedLibrary(name, settings))
@@ -3120,25 +3221,28 @@ export class DecodeEngine {
         }
     }
 
-    public async decodeCharGroups(settings: LoadSettings_T = {}): Promise<ICharacterGroup[]> {
+    public async decodeCharGroups(settings: LoadSettings_T = {}, names: string[] = null): Promise<ICharacterGroup[]> {
         this.setLoadSettings(settings);
-        if (this.cacheCharGroups) return this.cacheCharGroups;
+        if (this.cacheCharGroups) return names ? this.cacheCharGroups.filter(group => names.includes(group.name)) : this.cacheCharGroups;
 
         const cacheSettings = { cache: settings.cache };
-        const cached = await DecodeCache.loadCachedLibrary("character_groups", cacheSettings);
+        const key = names ? `character_groups_${names.join("_")}` : "character_groups";
+        let cached = await DecodeCache.loadCachedLibrary("character_groups", cacheSettings);
+        if (cached) this.cacheCharGroups = cached.groups;
+        else if (names) cached = await DecodeCache.loadCachedLibrary(key, cacheSettings);
 
         if (cached) {
             for (const [index, pieces] of cached.hairPieces) this.cacheCharacterHairPieces.set(index, pieces);
-            return this.cacheCharGroups = cached.groups;
+            return names ? cached.groups.filter(group => names.includes(group.name)) : cached.groups;
         }
 
-        const groups = await this.buildCharGroups();
-
-        await DecodeCache.storeCachedLibraryDurable("character_groups", cacheSettings, { groups, hairPieces: this.cacheCharacterHairPieces });
-        return this.cacheCharGroups = groups;
+        const groups = await this.buildCharGroups(names);
+        await DecodeCache.storeCachedLibraryDurable(key, cacheSettings, { groups, hairPieces: this.cacheCharacterHairPieces });
+        if (!names) this.cacheCharGroups = groups;
+        return groups;
     }
 
-    protected async buildCharGroups(): Promise<ICharacterGroup[]> {
+    protected async buildCharGroups(names: string[]): Promise<ICharacterGroup[]> {
         const rows = await this.decodeCharGrp();
         const armorRows = await this.decodeArmorGrp();
         const itemNames = new Map((await this.decodeItemNames()).map(item => [item.id as number, item]));
@@ -3151,6 +3255,9 @@ export class DecodeEngine {
                 if (index !== SchemasC4.CHARGRP_RECORD_COUNT - 1) throw new Error(`Character group '${index}' is unexpectedly empty.`);
                 continue;
             }
+
+            const name = splitObjectPath(row.face_mesh[0] as string)[1].replace(/_m\d+_f$/, "");
+            if (names && !names.includes(name)) continue;
 
             const pieces = await this.characterHairPieces(index);
             const armor = { chest: [], legs: [], gloves: [], boots: [] } as ICharacterArmorOptions;
@@ -3170,7 +3277,7 @@ export class DecodeEngine {
 
             groups.push({
                 index,
-                name: splitObjectPath(row.face_mesh[0] as string)[1].replace(/_m\d+_f$/, ""),
+                name,
                 faceVariants: (row.face_tex as string[]).length,
                 hairStyles: [...pieces.keys()].sort((a, b) => a - b),
                 hairColours: Object.fromEntries([...pieces].map(([style, colours]) => [style, [...colours.keys()].sort((a, b) => a - b)])),
@@ -3238,16 +3345,17 @@ export class DecodeEngine {
         const parts = [
             { rightHand: equipment.rightHand, enchantLevel: equipment.enchantLevel },
             { leftHand: equipment.leftHand !== equipment.rightHand ? equipment.leftHand : 0 },
-            { head: equipment.hair ? 0 : equipment.head, hair: equipment.hair }
+            { head: equipment.hair ? 0 : equipment.head, hair: equipment.hair },
+            { back: enableCloaks ? equipment.back : 0 }
         ];
         const info: IPawnEquipmentDecodeInfo = { weaponType: WeaponType.WT_HAND, items: [] };
 
         for (let i = 0; i < parts.length; i++) {
             const part = parts[i];
 
-            if (!part.rightHand && !part.leftHand && !part.head && !part.hair) continue;
+            if (!part.rightHand && !part.leftHand && !part.head && !part.hair && !part.back) continue;
 
-            const key = `${i === 0 && weapon && weapon.is_hero > -1 ? "hero:" : ""}${JSON.stringify([part, i === 2 ? row.face_mesh[0] : null, part.hair ? hairVariant : null])}`;
+            const key = `${i === 0 && weapon && weapon.is_hero > -1 ? "hero:" : ""}${JSON.stringify([part, i >= 2 ? row.face_mesh[0] : null, part.hair ? hairVariant : null])}`;
             const assets = await this.getStoredAssets("character_equipment", key, builder.getSettings(), async () => {
                 const assets = new DecodeLibrary();
 
@@ -3342,7 +3450,18 @@ export class DecodeEngine {
             for (const [mesh, texture] of getCharacterArmorPaths(row, head)) info.items.push({ mesh, skins: [texture], bone: "HeadBone" });
         }
 
-        for (const item of info.items) await this.pullScriptAssets(library, builder, null, { Mesh: item.mesh, Skins: item.skins }, item.extraMesh);
+        if (equipment.back) {
+            const back = (await this.decodeArmorGrp()).find(row => row.id === equipment.back);
+
+            if (!back || back.body_part !== SchemasC4.CHARACTER_BACK_SLOT)
+                throw new Error(`Armor '${equipment.back}' does not fit 'back'.`);
+
+            // NCCloakSimul::SetUserForce 0x77e04e resolves cape_bone on the pawn.
+            for (const [mesh, texture] of getCharacterArmorPaths(row, back)) info.items.push({ mesh, skins: [texture], bone: "cape_bone" });
+        }
+
+        // The cloak's rigid LOD omits the cloth weights stored in its base mesh.
+        for (const item of info.items) await this.pullScriptAssets(library, builder, null, { Mesh: item.mesh, Skins: item.skins }, item.extraMesh, item.bone === "cape_bone");
 
         if (equipment.hair) {
             let locations = this.cacheCharacterHairTables.get("hairaccessorylocgrp");
@@ -3578,7 +3697,7 @@ export class DecodeEngine {
         const skillVisualsById = new Map<number, { level: number, hitTime: number, animationCategory: string, castStyle: number, isMagic: boolean, visualEffect: string, isMultiShot: boolean }>();
         const skillAttacksByNpcId = new Map<number, NpcSkillAttack_T[]>();
         const enterEventsById = new Map(enterEvents.datarows.map(row => [row.id as number, {
-            sound: row.skill_sound as string,
+            sound: row.sound_name as string,
             soundVolume: row.sound_vol as number,
             soundRadius: row.sound_rad as number,
             isRise: row.isrise as number,
@@ -3657,7 +3776,7 @@ export class DecodeEngine {
             alternateTextures: (row.tex2 as string[]).filter(path => path && path.toLowerCase() !== "none"),
             skillAttacks: skillAttacksByNpcId.get(row.tag as number) || [],
             enterEvent: enterEventsById.get(row.tag as number) || null,
-            questMark: row.UNK1 > 0 ? { minLevel: row.levelLimLo as number, maxLevel: row.levelLimHi as number, classIds: row.UNK2 as number[] } : null,
+            questMark: row.quest_be > 0 ? { minLevel: row.levelLimLo as number, maxLevel: row.levelLimHi as number, classIds: row.class_limit as number[] } : null,
             // Engine.dll NpcDataLoad 0x73205d/0x7320ad and 0x732103..0x732159.
             sounds: {
                 defense: { sounds: (row.sound2 as string[]).slice(0, 5), volume: row.soundVolume as number, radius: row.soundRadius as number },

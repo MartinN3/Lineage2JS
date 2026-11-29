@@ -1,3 +1,4 @@
+import { hasScriptStateCode } from "@l2js/engine/decode-library";
 import type { WarriorAnimations_T, LocalizationProperty_T, UserConfig_T, LoadSettings_T } from "@l2js/engine/contracts/config";
 import type { ICharacterArmorSelection, ICharacterGroup, INpcDefinition, NpcSkillAttack_T, ICharacterEquipment, INpcEquipment } from "@l2js/engine/contracts/pawn";
 
@@ -8,6 +9,15 @@ export type ForgetSharedTexturesMessage_T = { type: "forgetSharedTextures"; keys
 export type ForgetSharedSoundsMessage_T = { type: "forgetSharedSounds"; keys: string[] };
 export type ConfirmSharedTexturesMessage_T = { type: "confirmSharedTextures"; keys: string[] };
 export type ConfirmSharedScriptMessage_T = { type: "confirmSharedScript"; keys: Record<"scriptClasses" | "scriptFunctions" | "scriptStates" | "scriptObjects", string[]> };
+
+export function getSharedScriptKey(group: keyof ConfirmSharedScriptMessage_T["keys"], id: string, value: any): string {
+    if (group === "scriptClasses" && hasScriptStateCode(value)) return id + "\0states";
+    if (group === "scriptObjects") {
+        const path = value.path.toLowerCase();
+        return id + "\0" + value.classId.toLowerCase() + (path === id ? "" : "\0" + path) + (value.properties ? "\0properties" : "");
+    }
+    return id;
+}
 
 export type InitMessage_T = { type: "init"; assetFiles: AssetFiles_T; servedAssets: ServedAssets_T; };
 
@@ -20,7 +30,7 @@ export type DecodeMessage_T = {
 };
 
 export type PrecacheMessage_T = { type: "precache"; requestId: number; sectorName: string; settings: LoadSettings_T; };
-export type PackageDependenciesMessage_T = { type: "packageDependencies"; requestId: number; path: string; settings: LoadSettings_T; };
+export type PackageDependenciesMessage_T = { type: "packageDependencies"; requestId: number; path: string; names?: string[]; settings: LoadSettings_T; };
 export type SectorPackagesMessage_T = { type: "sectorPackages"; requestId: number; sectorName: string; settings: LoadSettings_T; };
 export type SectorPackagesReadyMessage_T = { type: "sectorPackagesReady"; ready: { requestId: number, packages: string[] }; };
 export type SectorPackagesListedMessage_T = { type: "sectorPackagesListed"; requestId: number; packages: string[]; };
@@ -36,13 +46,13 @@ export type MatineeScene_T = { tag: string; actions: MatineeAction_T[]; };
 export type UITexture_T = { path: string; width: number; height: number; frames: ArrayBuffer[]; frameTime: number; };
 export type ItemInfo_T = { templateClass: "weapon" | "armor" | "etc" | null; addName: string; description: string; popup: number; isRecipe: boolean; isArrowOrLure: boolean; crystallizable: boolean; canShowEnchant: boolean; equipSound: string; meshTextures: string[]; equipmentIcons: string[]; weight: number; crystalType: number; consumeType: number; etcType: number; weaponType: number; pAtk: number; mAtk: number; speed: number; soulshots: number; spiritshots: number; mpConsume: number; shieldPDef: number; shieldRate: number; avoidModify: number; armorType: number; bodyPart: number; pDef: number; mDef: number; mpBonus: number; };
 export type SkillInfo_T = { name: string; description: string; icon: string; type: number; hpConsume: number; mpConsume: number; range: number; isToggle: boolean; isDebuff: boolean; isEnchanted: boolean; enchantName: string; enchantDescription: string; enchantSkillLevel: number; };
-export type QuestInfo_T = { tag: number; id: number; progressId: number; title: string; progressTitle: string; description: string; itemIds: number[]; itemCounts: number[]; minLevel: number; maxLevel: number; classification: number; entityName: string; questX: number; questY: number; questZ: number; unk0: number; unk1: number; unk2: number; unk3: number; entityX: number; entityY: number; entityZ: number; raceRestriction: string; shortDescription: string; };
+export type QuestInfo_T = { tag: number; id: number; progressId: number; title: string; progressTitle: string; description: string; itemIds: number[]; itemCounts: number[]; minLevel: number; maxLevel: number; classification: number; entityName: string; questX: number; questY: number; questZ: number; isHuntingTarget: boolean; showsProgressComplete: boolean; showsItemsComplete: boolean; startNpcId: number; entityX: number; entityY: number; entityZ: number; raceRestriction: string; shortDescription: string; };
 export type RecipeInfo_T = { id: number; itemId: number; level: number; productId: number; count: number; mpCost: number; successRate: number; materials: [number, number][]; };
 export type HennaInfo_T = { dyeItemId: number; name: string; icon: string; addName: string; description: string; };
 export type ZoneName_T = { id: number; color: number; sectorX: number; sectorY: number; top: number; bottom: number; name: string; };
 export type ZoneNameMask_T = { width: number; height: number; pixels: Uint8Array; };
 export type BitmapFontSource_T = { texture: string; glyph: string; };
-export type GameStrings_T = { petitionCategories: { titleId: number; link: string; }[]; trueFonts: Record<string, TrueFont_T>; bitmapFonts: { small: BitmapFontSource_T; large: BitmapFontSource_T; }; zoneNames: ZoneName_T[]; zoneNameMasks: Record<string, ZoneNameMask_T>; socialSounds: Record<number, { sound: string; volume: number; radius: number; }[]>; systemMessages: Record<number, string>; systemMessageColors: Record<number, number>; systemMessageGroups: Record<number, number>; systemMessageSounds: Record<number, string>; systemMessageVoices: Record<number, string>; sysStrings: Record<number, string>; serverNames: Record<number, string>; npcNames: Record<number, string>; staticObjectNames: Record<number, string>; npcPassiveSkills: Record<number, number[]>; npcTitles: Record<number, string>; npcTitleColors: Record<number, number>; obsceneWords: string[]; residences: Record<number, string>; quests: QuestInfo_T[]; recipes: RecipeInfo_T[]; hennas: Record<number, HennaInfo_T>; skillIcons: Record<number, string>; skillCastStyles: Record<string, number>; skillRecords: Record<string, NpcSkillAttack_T>; skillInfos: Record<string, SkillInfo_T>; actions: Record<number, { name: string, icon: string, type: number, category: number, allowedNpcIds: number[], command: string, macroCommand: string, requiresMount: boolean }>; logonSpots: [number, number, number, number][]; classNames: Record<number, string>; skillNames: Record<number, string>; skillCommands: Record<string, number>; commands: Record<number, string>; itemNames: Record<number, string>; itemIcons: Record<number, string>; itemInfos: Record<number, ItemInfo_T>; symbols: Record<string, string>; };
+export type GameStrings_T = { petitionCategories: { titleId: number; link: string; }[]; trueFonts: Record<string, TrueFont_T>; bitmapFonts: { small: BitmapFontSource_T; large: BitmapFontSource_T; }; zoneNames: ZoneName_T[]; zoneNameMasks: Record<string, ZoneNameMask_T>; socialSounds: Record<number, { sound: string; volume: number; radius: number; }[]>; systemMessages: Record<number, string>; systemMessageColors: Record<number, number>; systemMessageGroups: Record<number, number>; systemMessageSounds: Record<number, string>; systemMessageVoices: Record<number, string>; sysStrings: Record<number, string>; serverNames: Record<number, string>; npcNames: Record<number, string>; staticObjectNames: Record<number, string>; npcPassiveSkills: Record<number, number[]>; npcHpShowable: Record<number, boolean>; npcTitles: Record<number, string>; npcTitleColors: Record<number, number>; obsceneWords: string[]; residences: Record<number, string>; quests: QuestInfo_T[]; recipes: RecipeInfo_T[]; hennas: Record<number, HennaInfo_T>; skillIcons: Record<number, string>; skillCastStyles: Record<string, number>; skillRecords: Record<string, NpcSkillAttack_T>; skillInfos: Record<string, SkillInfo_T>; actions: Record<number, { name: string, icon: string, type: number, category: number, allowedNpcIds: number[], command: string, macroCommand: string, requiresMount: boolean }>; logonSpots: [number, number, number, number][]; classNames: Record<number, string>; skillNames: Record<number, string>; skillCommands: Record<string, number>; commands: Record<number, string>; itemNames: Record<number, string>; itemIcons: Record<number, string>; itemInfos: Record<number, ItemInfo_T>; symbols: Record<string, string>; };
 export type PlayerSkillInfo_T = { id: number; level: number; name: string; animationCategory: string; hitTime: number; castRange: number; previewTarget?: "self"; };
 
 export type DecodeCharacterEquipmentMessage_T = { type: "decodeCharacterEquipment"; requestId: number; settings: LoadSettings_T; charIndex: number; hairVariant: number; equipment: ICharacterEquipment; };
@@ -83,14 +93,14 @@ export type DecodeEffectTemplatesMessage_T = {
     requiredSounds: boolean;
 };
 
-export type CharGroupsMessage_T = { type: "charGroups"; requestId: number; settings: LoadSettings_T; };
+export type CharGroupsMessage_T = { type: "charGroups"; requestId: number; settings: LoadSettings_T; names?: string[]; };
 export type ResolveNpcMessage_T = { type: "resolveNpc"; requestId: number; selector: string | number; settings: LoadSettings_T; };
 export type ListNpcsMessage_T = { type: "listNpcs"; requestId: number; settings: LoadSettings_T; };
 export type ListPlayerSkillsMessage_T = { type: "listPlayerSkills"; requestId: number; includeAssetVariants?: boolean; };
 export type GameStringsMessage_T = { type: "gameStrings"; requestId: number; settings: LoadSettings_T; };
 export type MatineeScenesMessage_T = { type: "matineeScenes"; requestId: number; levelName: string; };
 export type DecodeUITexturesMessage_T = { type: "decodeUITextures"; requestId: number; settings: LoadSettings_T; paths: string[]; useIntrinsicAlpha?: boolean; };
-export type PrecacheCharactersMessage_T = { type: "precacheCharacters"; requestId: number; settings: LoadSettings_T; charIndex: number; };
+export type PrecacheCharactersMessage_T = { type: "precacheCharacters"; requestId: number; settings: LoadSettings_T; charIndex: number; name: string; };
 export type CharactersPrecachedMessage_T = { type: "charactersPrecached"; requestId: number; };
 export type PrecacheNpcBundleMessage_T = { type: "precacheNpcBundle"; requestId: number; settings: LoadSettings_T; packageName: string; };
 export type NpcBundlePrecachedMessage_T = { type: "npcBundlePrecached"; requestId: number; };
